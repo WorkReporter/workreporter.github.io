@@ -11,7 +11,7 @@
     <title>מערכת דיווח שעות - ניהול</title>
     <script>
         (function () {
-            var CURRENT_CLIENT_VERSION = '20261018-2';
+            var CURRENT_CLIENT_VERSION = '20261203-1';
             var params = new URLSearchParams(window.location.search);
             var currentVersion = params.get('v');
             if (currentVersion && currentVersion !== CURRENT_CLIENT_VERSION) {
@@ -2730,7 +2730,7 @@
     <script type="module">
         import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
         import { getAuth, onAuthStateChanged, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-        import { getDatabase, ref, get, set, query, orderByChild, equalTo, onValue } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
+        import { getDatabase, ref, get, set, update, query, orderByChild, equalTo, onValue } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js';
 
         // Firebase configuration - Replace with your config
         const firebaseConfig = {
@@ -2749,7 +2749,7 @@
         const db = getDatabase(app);
 
         // Make Firebase available globally (include signOut and set)
-        window.firebaseApp = { app, auth, db, get, ref, set, query, orderByChild, equalTo, signOut };
+        window.firebaseApp = { app, auth, db, get, ref, set, update, query, orderByChild, equalTo, signOut };
 
         // ---------- Connectivity & health monitor ----------
         // Warn the manager when something is wrong so they know the data on screen may
@@ -3306,6 +3306,7 @@
         </div>
     </div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/3.9.1/chart.min.js"></script>
+    <script src="categorization_cleanup.js?v=20261203-1"></script>
     <script>
         const AppState = {
             currentUser: null,
@@ -3320,6 +3321,14 @@
             currentYear: new Date().getFullYear(),
             reportData: null,
             categorizations: new Map(),
+            // true when loading the categorizations failed - saving is blocked so an empty
+            // map can never overwrite the manager's real categorizations
+            categorizationsLoadFailed: false,
+            // the employee whose categorizations are in `categorizations` (null until loaded)
+            categorizationsFor: null,
+            // full reports/{employeeId} node of the selected employee (all dates) + whose it is
+            rawEmployeeReports: null,
+            rawEmployeeReportsFor: null,
             finalReport: null,
             isGrouped: false,
             currentActiveResearcherInput: null, // Track which dropdown was last clicked
@@ -3969,6 +3978,18 @@
                 console.warn('[SAVE] Aborted - missing path or invalid dataMap');
                 return;
             }
+            const selectedId = AppState.selectedEmployee?.id;
+            if (AppState.categorizationsLoadFailed || AppState.categorizationsFor !== selectedId) {
+                // set() below replaces the whole node - never write a map that wasn't loaded for THIS employee
+                console.warn('[SAVE] Aborted - categorizations not loaded for the selected employee');
+                showToast('❌ הקיטלוגים לא נטענו כראוי ולכן לא נשמרו. יש לרענן את העמוד.', 'error');
+                return;
+            }
+            // remember which task each categorization was made for (see categorization_cleanup.js)
+            if (window.CategorizationCleanup && AppState.rawEmployeeReports && AppState.rawEmployeeReportsFor === selectedId) {
+                const sigs = window.CategorizationCleanup.missingSignatures(AppState.rawEmployeeReports, dataMap);
+                Object.entries(sigs).forEach(([k, v]) => dataMap.set(k, v));
+            }
             try {
                 const { db, ref, set } = window.firebaseApp;
                 const categRef = ref(db, path);
@@ -3992,10 +4013,13 @@
         async function loadManagerCategorizationsFromDB() {
             const path = getManagerCategorizationsPath();
             console.log('[LOAD] Starting load operation. Path:', path);
+            AppState.categorizationsFor = null;   // set by the caller once the map is in place
             if (!path) {
                 console.warn('[LOAD] Aborted - missing path');
+                AppState.categorizationsLoadFailed = true;
                 return new Map();
             }
+            AppState.categorizationsLoadFailed = false;
             try {
                 const { db, ref, get } = window.firebaseApp;
                 const snapshot = await get(ref(db, path));
@@ -4010,9 +4034,52 @@
                 }
             } catch (error) {
                 console.error('[LOAD] ❌ Failed to load:', error);
-                showToast('❌ שגיאה בטעינת הקיטלוגים', 'error');
+                AppState.categorizationsLoadFailed = true;
+                showToast('❌ שגיאה בטעינת הקיטלוגים - שינויים לא יישמרו עד רענון העמוד', 'error');
             }
             return new Map();
+        }
+
+        // Removes categorizations whose task no longer exists (day changed to "לא עבדתי",
+        // task deleted, task replaced at the same position) and moves categorizations whose task
+        // only changed position. Runs against ALL of the employee's reports, never a date range.
+        // empId: the employee whose reports were fetched. Report ids are dates, shared by all
+        // employees, so running one employee's reports against another's categorizations would
+        // delete most of them - every step re-checks that everything belongs to empId.
+        async function cleanupCategorizationsForEmployee(empId) {
+            const CC = window.CategorizationCleanup;
+            const belongs = () => AppState.selectedEmployee?.id === empId
+                && AppState.rawEmployeeReportsFor === empId
+                && AppState.categorizationsFor === empId
+                && !AppState.categorizationsLoadFailed;
+            if (!CC || !empId || !AppState.currentUser || !AppState.rawEmployeeReports || !belongs()) return;
+            if (!(AppState.categorizations instanceof Map) || AppState.categorizations.size === 0) return;
+            const path = `${CATEGORIZATIONS_DB_PATH}/${AppState.currentUser.uid}/${empId}`;
+
+            const plan = CC.planCategorizationCleanup(AppState.rawEmployeeReports, AppState.categorizations);
+            if (CC.isPlanEmpty(plan)) return;
+
+            // safety net: an unusually large removal points to a mismatch, not to real edits
+            const categorizedTasks = new Set([...AppState.categorizations.keys()]
+                .filter(k => !k.endsWith('_sig')).map(k => CC.splitKey(k).base)).size;
+            const removed = plan.stats?.removed || 0;
+            if (removed > 5 && removed > categorizedTasks * 0.3) {
+                console.warn(`[CLEANUP] Skipped - would remove ${removed} of ${categorizedTasks} categorizations`, plan);
+                return;
+            }
+            if (!belongs()) return;
+            console.log('[CLEANUP] plan:', plan);
+            CC.applyPlanToMap(AppState.categorizations, plan);
+            try {
+                const { db, ref, update } = window.firebaseApp;
+                await window.saveWithTimeout(update(ref(db, path), CC.planToUpdatePayload(plan)));
+                const { moved } = plan.stats || {};
+                if (removed > 0) showToast(`נוקו ${removed} קיטלוגים של משימות שנמחקו או שונו אצל העובד/ת`, 'info');
+                if (moved > 0) console.log(`[CLEANUP] ${moved} categorizations followed their task to a new position`);
+            } catch (error) {
+                // the in-memory map is already clean; the next save writes it anyway
+                console.error('[CLEANUP] Failed to persist cleanup:', error);
+            }
         }
 
         function saveCategorizationsToCache() {
@@ -4055,14 +4122,19 @@
             return [];
         }
 
-        async function loadEmployeeReports(employeeId, startDate, endDate) {
+        // The whole reports/{employeeId} node (all dates). Throws on a read error.
+        async function fetchEmployeeReportsRaw(employeeId) {
             const { db, ref, get } = window.firebaseApp;
-            const reportsRef = ref(db, `reports/${employeeId}`);
-            const snapshot = await get(reportsRef);
-            if (!snapshot.exists()) return [];
+            const snapshot = await get(ref(db, `reports/${employeeId}`));
+            return snapshot.exists() ? (snapshot.val() || {}) : {};
+        }
+
+        // rawData (optional): an already-fetched reports/{employeeId} node, to avoid a second read
+        async function loadEmployeeReports(employeeId, startDate, endDate, rawData) {
+            const data = rawData || await fetchEmployeeReportsRaw(employeeId);
+            if (!data || Object.keys(data).length === 0) return [];
 
             const reports = [];
-            const data = snapshot.val();
             const start = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
             const end = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
 
@@ -4653,12 +4725,26 @@
             showIntermediateScreen();
             try {
                 console.log('[REPORT] Starting intermediate report generation');
-                const reports = await loadEmployeeReports(AppState.selectedEmployee.id, AppState.selectedStartDate, AppState.selectedEndDate);
+                const empId = AppState.selectedEmployee.id;   // everything below must belong to this employee
+                AppState.rawEmployeeReports = null;
+                AppState.rawEmployeeReportsFor = null;
+                const rawReports = await fetchEmployeeReportsRaw(empId);
+                AppState.rawEmployeeReports = rawReports;
+                AppState.rawEmployeeReportsFor = empId;
+                const reports = await loadEmployeeReports(empId, AppState.selectedStartDate, AppState.selectedEndDate, rawReports);
                 AppState.reportData = processReportData(reports);
                 // טוען פעם אחת מהשרת (אם צריך) ואז שומר ב-AppState, כמו שהיה פע�� בקאש המקומי
                 console.log('[REPORT] Loading categorizations from server...');
                 AppState.categorizations = await loadCategorizationsFromServer();
+                if (AppState.selectedEmployee?.id !== empId) {
+                    // the selection changed while loading - this map may belong to someone else
+                    AppState.categorizationsLoadFailed = true;
+                    return;
+                }
+                AppState.categorizationsFor = empId;
                 console.log('[REPORT] Categorizations loaded:', AppState.categorizations.size, 'entries');
+                // ניקוי קיטלוגים של משימות שנמחקו/שונו - מול כל הדיווחים של העובד, לא רק הטווח שנבחר
+                await cleanupCategorizationsForEmployee(empId);
                 renderIntermediateReport(AppState.reportData);
             } catch (error) {
                 console.error('Error generating intermediate report:', error);
@@ -5590,14 +5676,21 @@
             return (allEntries || []).find(e => e.reportId === keyReportId && e.entryIndex === keyEntryIndex) || null;
         }
 
-        async function loadEmployeeCategorizations(empId) {
+        // reports (optional): the employee's loaded reports. When given, categorizations whose task
+        // was deleted or replaced are dropped from the returned map (read-only - nothing is written).
+        async function loadEmployeeCategorizations(empId, reports) {
             if (!AppState.currentUser || !empId) return new Map();
             try {
                 const { db, ref, get } = window.firebaseApp;
                 const catPath = `${CATEGORIZATIONS_DB_PATH}/${AppState.currentUser.uid}/${empId}`;
                 const catSnap = await get(ref(db, catPath));
                 if (catSnap.exists()) {
-                    return new Map(Object.entries(catSnap.val() || {}));
+                    const map = new Map(Object.entries(catSnap.val() || {}));
+                    const CC = window.CategorizationCleanup;
+                    if (CC && Array.isArray(reports)) {
+                        CC.applyPlanToMap(map, CC.planCategorizationCleanup(CC.reportsArrayToObject(reports), map));
+                    }
+                    return map;
                 }
             } catch (e) { /* ignore */ }
             return new Map();
@@ -5973,7 +6066,7 @@
                     // תמיד טוען קיטלוג כדי לבנות מפה ממופה מלאה
                     let empCatMap = new Map();
                     if (AppState.currentUser) {
-                        empCatMap = await loadEmployeeCategorizations(emp.id);
+                        empCatMap = await loadEmployeeCategorizations(emp.id, reports);
                     }
 
                     const mappedResult = computeRelativeAllocations(allEntries, empCatMap);
@@ -6004,7 +6097,7 @@
                     if (includeCategorized && empCatMap.size > 0) {
                         // Match categorizations to entries in reports
                         empCatMap.forEach((catValue, catKey) => {
-                            if (catKey.endsWith('_custom') || catKey.endsWith('_activeResearcher')) return;
+                            if (catKey.endsWith('_custom') || catKey.endsWith('_activeResearcher') || catKey.endsWith('_sig')) return;
                             const shouldInclude = isSeminarMode
                                 ? catValue === 'seminar'
                                 : catValue === 'active' &&
@@ -6385,7 +6478,7 @@
                     const entriesIndex = buildEntriesIndex(allEntries);
                     let empCatMap = new Map();
                     if ((includeCategorized || includeRelative) && AppState.currentUser) {
-                        empCatMap = await loadEmployeeCategorizations(emp.id);
+                        empCatMap = await loadEmployeeCategorizations(emp.id, reports);
                     }
 
                     // חישוב מפה ממופה מלאה לצורך אחוזים מדויקים
